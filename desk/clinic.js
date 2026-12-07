@@ -3,6 +3,8 @@ import { Database, event } from './database.js';
 import { Reports } from './reports.js';
 import { Dispatch } from '../exchange/dispatch.js';
 import { Intake } from '../exchange/intake.js';
+import { CustodyDispatch } from '../exchange/custody-dispatch.js';
+import { CustodyIntake } from '../exchange/custody-intake.js';
 import { reconcile } from './reconcile.js';
 import { referralView } from './case-view.js';
 import { shape, validateIdentity, publicCard, hash, id, int } from '../exchange/wire.js';
@@ -16,6 +18,8 @@ export class ExchangeDesk {
     this.reports = new Reports(this.db, identity.institution);
     this.dispatch = new Dispatch(this.db, this.identity, this.authority, this.reports);
     this.intake = new Intake(this.db, this.identity, this.authority, this.reports);
+    this.custodyDispatch = new CustodyDispatch(this.db, this.identity, this.authority, this.reports);
+    this.custodyIntake = new CustodyIntake(this.db, this.identity, this.authority, this.reports);
   }
 
   close() {
@@ -39,7 +43,9 @@ export class ExchangeDesk {
     return this.change('peer-disable', (now) => {
       const peer = this.authority.disablePeer(input, now);
       const stopped = this.dispatch.stopPeer(peer.institution, 'PEER_DISABLED');
-      return event(peer.institution, { peer, stopped }, { reason: input.reason, stopped });
+      const custodyStopped = this.custodyDispatch.stopPeer(peer.institution, 'PEER_DISABLED');
+      return event(peer.institution, { peer, stopped, custodyStopped },
+        { reason: input.reason, stopped, custodyStopped });
     });
   }
 
@@ -51,7 +57,10 @@ export class ExchangeDesk {
     return this.change('grant-withdraw', (now) => {
       const grant = this.authority.withdraw(input, now);
       const stopped = grant.direction === 'out' ? this.dispatch.stopGrant(grant.id, 'GRANT_WITHDRAWN') : 0;
-      return event(grant.id, { grant, stopped }, { direction: grant.direction, stopped });
+      const custodyStopped = grant.direction === 'out'
+        ? this.custodyDispatch.stopGrant(grant.id, 'GRANT_WITHDRAWN') : 0;
+      return event(grant.id, { grant, stopped, custodyStopped },
+        { direction: grant.direction, stopped, custodyStopped });
     });
   }
 
@@ -86,15 +95,126 @@ export class ExchangeDesk {
       }
       const stopped = this.dispatch.expire(peer, now, limit);
       const receipts = this.intake.expire(peer, now, limit);
-      return event(peer ?? this.identity.institution, { stopped, receipts }, {
-        stopped,
-        closed: receipts.map(({ message, packetHash }) => ({ message, packetHash })),
-      });
+      const custodyStopped = this.custodyDispatch.expire(peer, now, limit);
+      const custodyExpired = this.custodyIntake.expire(peer, now, limit);
+      return event(peer ?? this.identity.institution,
+        { stopped, receipts, custodyStopped, custodyExpired }, {
+          stopped,
+          custodyStopped,
+          closed: receipts.map(({ message, packetHash }) => ({ message, packetHash })),
+        });
     });
   }
 
   acknowledge(receipt) {
     return this.change('receipt-record', (now) => this.dispatch.acceptReceipt(receipt, now));
+  }
+
+  /* --------------------------- 双路安全交付 --------------------------- */
+
+  officerAdd(card) {
+    return this.change('officer-add', (now) => this.custodyDispatch.addOfficer(card, now));
+  }
+
+  officers() {
+    return this.custodyDispatch.listOfficers();
+  }
+
+  custodyPrepare(input) {
+    return this.change('custody-prepare', (now) => this.custodyDispatch.prepareCustody(input, now));
+  }
+
+  custodyOffer(input) {
+    return this.change('custody-offer', (now) => this.custodyDispatch.offerCustody(input, now));
+  }
+
+  custodyReceive(packet) {
+    return this.change('custody-receive', (now) => this.custodyIntake.receiveCustody(packet, now));
+  }
+
+  custodyRetry(input) {
+    return this.change('custody-retry', (now) => this.custodyIntake.retryCustody(input, now));
+  }
+
+  custodyAcknowledge(receipt) {
+    return this.change('custody-receipt', (now) => this.custodyDispatch.acceptCustodyReceipt(receipt, now));
+  }
+
+  authorizationRequest(input) {
+    return this.change('authorization-request', (now) => this.custodyDispatch.requestAuthorization(input, now));
+  }
+
+  authorizationReviewPacket(input) {
+    shape(input, ['authorizationId']);
+    return this.db.read(() => this.custodyDispatch.reviewPacket(input.authorizationId));
+  }
+
+  authorizationCancel(input) {
+    return this.change('authorization-cancel', (now) => this.custodyDispatch.cancelAuthorization(input, now));
+  }
+
+  warrantIssue(input) {
+    return this.change('warrant-issue', (now) => this.custodyDispatch.issueWarrant(input, now));
+  }
+
+  warrantReceive(packet) {
+    return this.change('warrant-receive', (now) => this.custodyIntake.receiveWarrant(packet, now));
+  }
+
+  warrantRetry(input) {
+    return this.change('warrant-retry', (now) => this.custodyIntake.retryWarrant(input, now));
+  }
+
+  revocationReceive(input) {
+    return this.change('revocation-receive', (now) => this.custodyIntake.receiveRevocation(input, now));
+  }
+
+  revocationNotice(input) {
+    return this.change('revocation-record', (now) => this.custodyDispatch.revocationNotice(input, now));
+  }
+
+  unseal(input) {
+    return this.change('custody-unseal', (now) => this.custodyIntake.unseal(input, now));
+  }
+
+  custodyOutgoing(query = {}) {
+    return this.custodyDispatch.listCustody(query);
+  }
+
+  custodyOutgoingDetail(query) {
+    return this.custodyDispatch.custodyDetail(query);
+  }
+
+  custodyIncoming(query = {}) {
+    return this.custodyIntake.listHeld(query);
+  }
+
+  custodyIncomingDetail(query) {
+    return this.custodyIntake.heldDetail(query);
+  }
+
+  custodyStatus(query) {
+    return this.db.read(() => this.custodyIntake.custodyStatus(query));
+  }
+
+  authorizations(query = {}) {
+    return this.custodyDispatch.listAuthorizations(query);
+  }
+
+  authorizationDetail(query) {
+    return this.custodyDispatch.authorizationDetail(query);
+  }
+
+  warrants(query = {}) {
+    return this.custodyIntake.listWarrants(query);
+  }
+
+  warrantDetail(query) {
+    return this.custodyIntake.warrantDetail(query);
+  }
+
+  deliveryFacts(query) {
+    return this.db.read(() => this.custodyDispatch.deliveryFacts(query));
   }
 
   peers() {

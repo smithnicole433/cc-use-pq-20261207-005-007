@@ -1,4 +1,7 @@
 import { checkEnvelope, checkReceipt, ensure, hash, publicCard } from '../exchange/wire.js';
+import {
+  checkCustodyEnvelope, checkCustodyReceipt, checkWarrantEnvelope, openCustody,
+} from '../exchange/custody.js';
 import { parse } from './database.js';
 
 function integrity(condition, message) {
@@ -75,6 +78,106 @@ function reconcileIncoming(db, authority, identity) {
   return { incoming, deferred, applied };
 }
 
+function reconcileCustodyOut(db, authority, identity) {
+  let prepared = 0;
+  let held = 0;
+  let adopted = 0;
+  for (const row of db.all('SELECT * FROM custody_out')) {
+    prepared++;
+    const packet = parse(row.packet);
+    const header = checkCustodyEnvelope(packet, publicCard(identity), row.peer);
+    integrity(hash(packet) === row.packet_hash && header.custodyId === row.custody_id
+      && header.from === identity.institution && header.to === row.peer
+      && header.expires === row.expires, '保管送件引用与密封件不符');
+    const grant = authority.requireGrant(row.grant_id, 'out');
+    const report = db.one('SELECT referral,subject FROM reports WHERE report=? AND version=?',
+      row.report, row.version);
+    integrity(grant.peer === row.peer && report?.referral === grant.referral
+      && report.subject === grant.subject, '保管送件关联病例与本地许可不符');
+    if (row.held_at !== null) {
+      held++;
+      integrity(row.held_receipt !== null, '保管事实缺少保管回执');
+      const body = checkCustodyReceipt(parse(row.held_receipt), authority.peer(row.peer, false),
+        identity.institution);
+      integrity(body.kind === 'CUSTODY' && body.refId === row.custody_id
+        && body.packetHash === row.packet_hash, '保管回执与保管送件不符');
+    }
+    if (row.adopted_at !== null) {
+      adopted++;
+      integrity(row.adopt_receipt !== null, '正式采用缺少授权路回执');
+      const body = checkCustodyReceipt(parse(row.adopt_receipt), authority.peer(row.peer, false),
+        identity.institution);
+      integrity(body.kind === 'WARRANT' && body.outcome === 'ADOPTED', '正式采用回执状态不符');
+    }
+  }
+  return { prepared, held, adopted };
+}
+
+function reconcileCustodyIn(db, authority, identity) {
+  let held = 0;
+  let adopted = 0;
+  for (const row of db.all('SELECT * FROM custody_in')) {
+    const packet = parse(row.packet);
+    const header = checkCustodyEnvelope(packet, authority.peer(row.peer, false), identity.institution);
+    integrity(header.custodyId === row.custody_id && hash(packet) === row.packet_hash,
+      '保管收件密封件与记录不符');
+    const { inner } = openCustody(packet, identity, authority.peer(row.peer, false));
+    integrity(inner.reportDigest === row.report_digest && inner.grantId === row.grant_id
+      && inner.custodyId === row.custody_id, '保管收件原件摘要或绑定与密封件不一致');
+    const receipt = checkCustodyReceipt(parse(row.receipt), publicCard(identity),
+      authority.peer(row.peer, false).institution);
+    integrity(receipt.kind === 'CUSTODY' && receipt.refId === row.custody_id
+      && receipt.packetHash === row.packet_hash, '保管收件回执与记录不符');
+    if (row.state === 'HELD' || row.state === 'DEFERRED') {
+      held++;
+      const count = db.one("SELECT COUNT(*) AS total FROM received_reports WHERE source_kind='CUSTODY' AND source_message=?",
+        row.custody_id);
+      integrity(count.total === 0, '未解封保管件不应存在正式报告');
+    }
+    if (row.state === 'ADOPTED') {
+      adopted++;
+      integrity(row.adopted_at !== null, '已解封保管件缺少解封时间');
+      const count = db.one("SELECT COUNT(*) AS total FROM received_reports WHERE source_kind='CUSTODY' AND source_message=?",
+        row.custody_id);
+      integrity(count.total === 1, '解封保管件缺少唯一正式报告');
+    }
+  }
+  for (const row of db.all('SELECT * FROM warrants_in')) {
+    if (row.packet !== null) {
+      const header = checkWarrantEnvelope(parse(row.packet), authority.peer(row.peer, false), identity.institution);
+      integrity(header.authorizationId === row.authorization_id && hash(parse(row.packet)) === row.packet_hash,
+        '授权令密封件与记录不符');
+    }
+    if (row.state === 'ADOPTED') {
+      const custody = db.one('SELECT state FROM custody_in WHERE peer=? AND custody_id=?',
+        row.peer, row.custody_id);
+      integrity(custody && custody.state === 'ADOPTED', '授权令标记采用但保管件未解封');
+    }
+    if (row.state === 'REVOKED') {
+      integrity(row.revoked_at !== null, '撤销授权令缺少撤销时间');
+    }
+  }
+  return { held, adopted };
+}
+
+function reconcileAuthorizations(db, authority) {
+  for (const row of db.all('SELECT * FROM authorizations')) {
+    const custody = db.one('SELECT * FROM custody_out WHERE custody_id=?', row.custody_id);
+    integrity(custody && custody.report_digest === row.report_digest && custody.peer === row.peer,
+      '授权与保管原件绑定不一致');
+    if (row.state === 'WARRANTED' || row.state === 'ADOPTED') {
+      integrity(row.warrant !== null && row.warrant_packet_hash !== null && row.decision !== null,
+        '已签发授权缺少授权令或决定书');
+    }
+    if (row.state === 'ADOPTED') {
+      integrity(custody.state === 'ADOPTED', '授权标记采用但保管送件未采用');
+    }
+    if (row.state === 'CANCELLED') {
+      integrity(row.warrant === null, '已取消授权不应发出授权令');
+    }
+  }
+}
+
 function verifyReportChains(rows, received) {
   let previous;
   for (const row of rows) {
@@ -107,12 +210,16 @@ export function reconcile(db, authority, identity) {
     const audit = db.verifyAudit();
     const send = reconcileOutgoing(db, authority, identity);
     const receive = reconcileIncoming(db, authority, identity);
+    const custodySend = reconcileCustodyOut(db, authority, identity);
+    const custodyReceive = reconcileCustodyIn(db, authority, identity);
+    reconcileAuthorizations(db, authority);
     const issuedVersions = verifyReportChains(db.all('SELECT * FROM reports ORDER BY report,version'), false);
     const receivedVersions = verifyReportChains(db.all('SELECT * FROM received_reports ORDER BY peer,report,version'), true);
     for (const grant of authority.listGrants()) {
       if (grant.direction === 'out') {
-        const count = db.one('SELECT COUNT(*) AS total FROM outgoing WHERE grant_id=?', grant.id);
-        integrity(count.total === grant.used, '发送许可计数与密封记录不一致');
+        const envelopes = db.one('SELECT COUNT(*) AS total FROM outgoing WHERE grant_id=?', grant.id);
+        const custodies = db.one('SELECT COUNT(*) AS total FROM custody_out WHERE grant_id=?', grant.id);
+        integrity(envelopes.total + custodies.total === grant.used, '发送许可计数与密封记录不一致');
       } else {
         const count = db.one('SELECT COUNT(*) AS total FROM received_reports WHERE grant_id=?', grant.id);
         integrity(count.total === grant.used, '接收许可计数与正式收取记录不一致');
@@ -123,7 +230,8 @@ export function reconcile(db, authority, identity) {
       integrity(grant.peer === row.peer && grant.referral === row.referral && grant.subject === row.subject,
         '正式收取关联许可范围不一致');
     }
-    integrity(receivedVersions === receive.applied, '正式报告版本与有效收取次数不符');
-    return { audit, send, receive, issuedVersions, receivedVersions };
+    integrity(receivedVersions === receive.applied + custodyReceive.adopted,
+      '正式报告版本与有效收取次数不符');
+    return { audit, send, receive, custodySend, custodyReceive, issuedVersions, receivedVersions };
   });
 }

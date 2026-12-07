@@ -89,7 +89,7 @@ export class Reports {
       id(peer), id(report));
   }
 
-  decide(payload, peer, message, grantId, now) {
+  decide(payload, peer, message, grantId, now, sourceKind = 'ENVELOPE') {
     const report = validateReport(payload);
     if (report.issuer !== peer) {
       return { outcome: 'REJECTED', reason: 'ISSUER_MISMATCH' };
@@ -114,9 +114,9 @@ export class Reports {
       return { outcome: 'REJECTED', reason: 'REPORT_CHAIN' };
     }
     this.db.run(`INSERT INTO received_reports(peer,report,version,referral,subject,content,content_hash,previous,
-      signed_at,issuer,received_at,source_message,grant_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      signed_at,issuer,received_at,source_kind,source_message,grant_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     peer, report.report, report.version, report.referral, report.subject, json(report.content), digest,
-    report.previous, report.signedAt, report.issuer, now, message, grantId);
+    report.previous, report.signedAt, report.issuer, now, sourceKind, message, grantId);
     return { outcome: 'APPLIED', reason: 'REPORT_ACCEPTED' };
   }
 

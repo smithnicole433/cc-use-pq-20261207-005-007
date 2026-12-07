@@ -51,3 +51,39 @@ retry 以 peer 和 message 重审待处理密文。必须重新判断本地许�
 - referral 以 referral 和 peer 给出该转诊与对端相关的许可、当前报告摘要与发送状态，视图只含必要的办理索引及状态。
 - audit 支持 after 和 limit 分页。verify 核对审计链、SQLite 引用、送件签名、待重审密封件、回执、报告修订链及许可额度。
 - SQLite 使用 WAL、外键与同步提交。写事务获取写锁并验证本地办理时钟不倒退。独立单位的数据库绑定既定公钥卡。对历史数据的验证依赖本地可信存储和受保护的备份，摘要链用于查出损坏和可核查的不一致。
+
+## 双路安全交付（提前保管与独立解封授权）
+
+远程会诊排期后，实验室可先把报告密文送到接诊医院登记保管，患者授权在另一条独立路径上后到。两条路径顺序可以颠倒，任一条单独到达都不能得到报告正文。普通密封件（prepare/offer/receive）与本机制并存、互不影响。
+
+### 角色与密钥分工
+
+- 实验室与医院沿用机构身份（Ed25519 签名钥 + X25519 密封钥）。
+- 独立病例授权员是第三角色，由 `bin/officer.js identity-new` 生成**只有 Ed25519 签名钥**的身份，没有 X25519 密封钥，账本中只登记授权元数据与报告摘要，任何材料都不含报告正文、双层密文或解封密钥。授权员能确认一笔授权，但没有报告阅览权。
+- 双方通过 officer-add 各自登记同一授权员公钥卡（字段 institution、signPublic）。
+
+### 两层加密与两条路径
+
+报告正文先由随机 DEK 做 AES-256-GCM 加密（custody-report 上下文绑定 custodyId 与报告摘要），DEK 再由实验室为本原件生成的独立 32 字节解封密钥 K 封装（dek-wrap 上下文额外绑定目标医院）。保管密封件 custody-envelope/1 以医院 X25519 公钥做 ECIES 外层密封，内层只含 sealedReport、dekWrap 与报告元数据摘要：医院用机构私钥只能打开外层核对来源并登记保管，K 不在该路径，仅凭机构私钥与先到密封件无法得到正文。
+
+授权路中，授权员对决定书 officer-decision/1 签名，决定书明确绑定 authorizationId、custodyId、reportDigest、目标医院 target、本地许可 grantId 与有效期。实验室核对后把 K 放入授权令 release-warrant/1（另一封 ECIES 密封件）送医院。解封时 openReportLayers 要求 custodyId、目标医院、报告摘要全部匹配，K 才能解开 DEK 封装，再通过报告修订链核验后正式收取。
+
+| 操作 | 输入和业务结果 |
+|---|---|
+| officer-add、officers | 登记或查看独立授权员公钥卡。重复登记幂等，异钥不能覆盖。 |
+| custody-prepare | grantId、report、version、ttlMs。检查发送许可后生成双层密封的保管件并消耗一次发送额度，同一许可与版本重复准备返回原 custodyId。 |
+| custody-offer、custody-receive | 取出保管密封件；医院核验来源、路由、本地许可后登记为 HELD（许可缺失或未生效为 DEFERRED 可重审），签发 custody-receipt/1 的 CUSTODY 回执。实验室确认回执后即掌握“保管”事实，无需为等授权重发密文。 |
+| authorization-request、authorization-review-packet | 实验室按 custodyId 发起授权申请，并取出只含元数据与摘要的送审包交给授权员。 |
+| 授权员 review、revoke | `bin/officer.js` 确认授权或撤销，签名材料回传实验室；授权员全程接触不到正文。 |
+| authorization-cancel | 实验室在授权令发出前取消申请，取消后不能签发授权令。 |
+| warrant-issue、warrant-receive | 实验室凭授权员决定书签发授权令；医院先于密文收到时登记 WARRANT_HELD 并可经 custody-status 查询原件是否尚未来到，密文后到自动解封；密文先到则授权令到达时解封。 |
+| unseal | 在两路材料均已到达但需要显式办理时，按 peer、custodyId 解封并正式收取，重复办理幂等且不重复扣额度。 |
+| revocation-receive、revocation-notice | 授权员撤销后，医院与实验室分别登记。未解封的授权令变为 REVOKED，后到的授权令被 REJECTED；已正式采用的原件返回 REVOKE_STANDING/ALREADY_ADOPTED，授权与保管终局保持 ADOPTED，绝不记成对端材料被收回。 |
+| custody-status、custody-incoming、warrants、delivery-facts | 医院查询保管/授权状态；实验室按 peer、report 取得三事实：custodyProvided（保管）、releaseProvided（授权材料实际提供）、formallyAdopted（正式采用）。 |
+
+### 绑定、隔离与持久化
+
+- 授权令的 target 绑定具体医院，另一医院收到路由即被拒；reportDigest 与 custodyId 绑定具体原件，另一报告的授权令无法替代解封（REPORT_DIGEST_MISMATCH / WARRANT_MISSING）；已撤销而未发出的授权、被取消的申请都不能用于解封。
+- 解封仍要求医院本地有效的 in 许可（范围、窗口、用途、额度），许可暂缺时保管件停在 DEFERRED，补齐后 custody-retry 续办。正式采用只扣一次接收额度。
+- 所有保管件、授权令、授权状态、回执均落 SQLite 并进入审计链；关闭重开后 HELD/DEFERRED/WARRANT_HELD 状态保持，未集齐两路时重启仍不能解封，集齐后续办。verify 额外核对保管密封件、授权令、授权状态与三事实额度，篡改保管摘要会被 INTEGRITY 拒绝。
+- 回执 custody-receipt/1 用 kind 区分 CUSTODY、WARRANT、REVOCATION 三类，outcome 取值随类别约束；自动解封由保管路触发时，医院另附一张 WARRANT/ADOPTED 回执供实验室推进正式采用事实。

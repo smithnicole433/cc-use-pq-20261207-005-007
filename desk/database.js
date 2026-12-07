@@ -86,13 +86,138 @@ CREATE TABLE IF NOT EXISTS received_reports (
     signed_at INTEGER NOT NULL,
     issuer TEXT NOT NULL,
     received_at INTEGER NOT NULL,
+    source_kind TEXT NOT NULL DEFAULT 'ENVELOPE'
+      CHECK(source_kind IN ('ENVELOPE', 'CUSTODY')),
     source_message TEXT NOT NULL,
     grant_id TEXT NOT NULL,
-    PRIMARY KEY(peer, report, version),
-    FOREIGN KEY(peer, source_message) REFERENCES incoming(peer, message)
-        DEFERRABLE INITIALLY DEFERRED
+    PRIMARY KEY(peer, report, version)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS received_referral ON received_reports(referral, peer, report, version);
+CREATE TABLE IF NOT EXISTS officers (
+    institution TEXT PRIMARY KEY,
+    card TEXT NOT NULL,
+    registered INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS custody_out (
+    custody_id TEXT PRIMARY KEY,
+    peer TEXT NOT NULL REFERENCES peers(institution),
+    grant_id TEXT NOT NULL,
+    report TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    packet TEXT NOT NULL,
+    packet_hash TEXT NOT NULL,
+    report_digest TEXT NOT NULL,
+    release_key TEXT NOT NULL,
+    dek TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN
+      ('READY','OFFERED','HELD','DEFERRED','ADOPTED','REJECTED','STOPPED')),
+    offer_count INTEGER NOT NULL DEFAULT 0,
+    offered_at INTEGER,
+    stop_reason TEXT,
+    held_receipt TEXT,
+    adopt_receipt TEXT,
+    held_at INTEGER,
+    adopted_at INTEGER,
+    FOREIGN KEY(report, version) REFERENCES reports(report, version),
+    UNIQUE(grant_id, report, version)
+) STRICT;
+CREATE INDEX IF NOT EXISTS custody_out_peer ON custody_out(peer, state, created);
+CREATE TABLE IF NOT EXISTS authorizations (
+    authorization_id TEXT PRIMARY KEY,
+    officer TEXT NOT NULL,
+    peer TEXT NOT NULL REFERENCES peers(institution),
+    custody_id TEXT,
+    report_digest TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    referral TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    decision TEXT,
+    decision_signed_at INTEGER,
+    warrant TEXT,
+    warrant_packet_hash TEXT,
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN
+      ('REQUESTED','CONFIRMED','CANCELLED','REVOKED','WARRANTED','ADOPTED')),
+    cancel_reason TEXT,
+    revoke_reason TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS auth_peer ON authorizations(peer, state);
+CREATE TABLE IF NOT EXISTS custody_in (
+    peer TEXT NOT NULL REFERENCES peers(institution),
+    custody_id TEXT NOT NULL,
+    packet_hash TEXT NOT NULL,
+    packet TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    report_digest TEXT NOT NULL,
+    report TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    referral TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('HELD','DEFERRED','ADOPTED','REJECTED')),
+    reason TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    receipt TEXT NOT NULL,
+    adopted_at INTEGER,
+    PRIMARY KEY(peer, custody_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS custody_in_pending ON custody_in(state, expires, custody_id);
+CREATE TABLE IF NOT EXISTS warrants_in (
+    peer TEXT NOT NULL REFERENCES peers(institution),
+    authorization_id TEXT NOT NULL,
+    packet_hash TEXT NOT NULL,
+    packet TEXT,
+    officer TEXT NOT NULL,
+    custody_id TEXT,
+    report_digest TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN
+      ('WARRANT_HELD','DEFERRED','ADOPTED','REVOKED','REJECTED')),
+    reason TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    receipt TEXT NOT NULL,
+    adopted_at INTEGER,
+    revoked_at INTEGER,
+    PRIMARY KEY(peer, authorization_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS warrants_in_pending ON warrants_in(state, authorization_id);
+CREATE TABLE IF NOT EXISTS audit (
+    number INTEGER PRIMARY KEY,
+    time INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    detail_hash TEXT NOT NULL,
+    prior TEXT,
+    entry_hash TEXT NOT NULL
+) STRICT;
+`;
+
+const OFFICER_SCHEMA = `
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS settings (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS officer_decisions (
+    authorization_id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    custody_id TEXT,
+    report_digest TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    referral TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('CONFIRMED','REVOKED')),
+    reason TEXT,
+    signed_at INTEGER NOT NULL,
+    decision_hash TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS audit (
     number INTEGER PRIMARY KEY,
     time INTEGER NOT NULL,
@@ -108,15 +233,17 @@ export function parse(value) {
   return JSON.parse(value);
 }
 
+export { OFFICER_SCHEMA };
+
 export class Database {
-  constructor(path, institution, fingerprint) {
+  constructor(path, institution, fingerprint, { schema = SCHEMA } = {}) {
     this.sql = new DatabaseSync(path);
     try {
       this.sql.exec('PRAGMA busy_timeout = 2500; PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;');
       this.sql.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
       this.sql.exec('BEGIN IMMEDIATE');
       try {
-        this.sql.exec(SCHEMA);
+        this.sql.exec(schema);
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'version', '1');
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'institution', institution);
         this.run('INSERT OR IGNORE INTO settings(name,value) VALUES (?,?)', 'fingerprint', fingerprint);
